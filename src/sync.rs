@@ -4,6 +4,8 @@ use crate::efi::{self, ConfigStore, EfiContext};
 use crate::log;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Bond removals that this run could not finish. Everything else was
 /// synchronized and published, the deletion markers survive in EFI, and the
@@ -28,10 +30,28 @@ fn describe<const N: usize>(mac: &str, sources: [Option<&BluetoothDevice>; N]) -
     }
 }
 
+/// The macOS signal handler's flag; other platforms have no SIGTERM handler
+/// installed by this crate and rely on `ctrlc` clearing the `running` flag.
+fn shutdown_requested() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::shutdown_requested()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Synchronization manager
 pub struct SyncManager {
     bt_manager: Box<dyn BluetoothManager>,
     store: Box<dyn ConfigStore>,
+    /// The monitor's `running` flag (`true` means keep running, `false` means a
+    /// graceful SIGTERM/SIGINT shutdown was requested). The macOS signal
+    /// handler owns its own flag; the monitor shares this one with the manager
+    /// so long sync iterations stop promptly.
+    running: Option<Arc<AtomicBool>>,
 }
 
 /// Conflicting fields have different authoritative sources depending on why a
@@ -47,7 +67,7 @@ enum MergePriority {
 impl SyncManager {
     #[cfg(test)]
     pub(crate) fn with_test_store(bt_manager: Box<dyn BluetoothManager>, store: Box<dyn ConfigStore>) -> Self {
-        Self { bt_manager, store }
+        Self { bt_manager, store, running: None }
     }
 
     /// Create a new sync manager
@@ -55,6 +75,7 @@ impl SyncManager {
         Self {
             bt_manager,
             store: Box::new(efi_context),
+            running: None,
         }
     }
 
@@ -64,7 +85,27 @@ impl SyncManager {
         Self {
             bt_manager,
             store: Box::new(EfiContext::default()),
+            running: None,
         }
+    }
+
+    /// Share the monitor's `running` flag: `true` keeps synchronization alive,
+    /// `false` (cleared by SIGTERM/SIGINT) stops long work. Only the macOS
+    /// daemon loop installs it, so this is unused on the other targets.
+    #[allow(dead_code)]
+    pub fn set_running_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.running = Some(flag);
+    }
+
+    /// True once a graceful shutdown was requested, i.e. the shared `running`
+    /// flag was cleared. Checked at the start of every synchronization
+    /// iteration so a SIGTERM during the initial sync does not wait for all
+    /// devices or an EFI write.
+    fn interrupted(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|flag| !flag.load(Ordering::Relaxed))
+            || shutdown_requested()
     }
 
     /// A successful write must be readable and preserve the complete shared state.
@@ -183,7 +224,17 @@ impl SyncManager {
     ///      * If it's NOT in EFI → ADD to EFI (new pairing on this OS)
     /// 4. Write updated bluevein.json back to EFI
     pub fn sync_bidirectional(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.interrupted() {
+            log!("[BlueVein] Synchronization cancelled by a shutdown request");
+            return Ok(());
+        }
         let result = self.sync_bidirectional_mode(true, true);
+        if self.interrupted() {
+            // Do not import or restart Bluetooth while the process is shutting
+            // down; the next start performs a complete sync.
+            log!("[BlueVein] Synchronization interrupted; skipping pending Bluetooth activation");
+            return Ok(());
+        }
         let applied = self.bt_manager.apply_pending();
         if let Err(error) = &applied {
             log!(
@@ -216,6 +267,10 @@ impl SyncManager {
     }
 
     fn sync_bidirectional_mode(&mut self, apply: bool, allow_local_writes: bool) -> Result<(), Box<dyn Error>> {
+        if self.interrupted() {
+            log!("[BlueVein] Synchronization cancelled before it started");
+            return Ok(());
+        }
         log!(
             "[BlueVein] Starting bidirectional synchronization (EFI device: {})...",
             self.store.display_name()
@@ -253,6 +308,10 @@ impl SyncManager {
 
         // Build system state map
         for adapter_mac in &adapters {
+            if self.interrupted() {
+                log!("[BlueVein] Synchronization interrupted while reading the local snapshot");
+                return Ok(());
+            }
             match self.bt_manager.get_devices(adapter_mac) {
                 Ok(devices) => {
                     {
@@ -285,6 +344,10 @@ impl SyncManager {
             // import (Linux stops bluetoothd on its first set_device call).
             let mut completed_deletions: HashSet<(String, String)> = HashSet::new();
             for adapter_mac in &adapters {
+                if self.interrupted() {
+                    log!("[BlueVein] Synchronization interrupted before processing removals");
+                    return Ok(());
+                }
                 let Some(efi_devices) = efi_cfg.get_adapter_devices(adapter_mac) else {
                     continue;
                 };
@@ -295,7 +358,7 @@ impl SyncManager {
                     let Some(marker) = &efi_device.pending_deletion else {
                         continue;
                     };
-                    if !matches!(marker.source.as_str(), "linux" | "windows")
+                    if !matches!(marker.source.as_str(), "linux" | "windows" | "macos")
                         || marker.source == self.bt_manager.platform_id()
                     {
                         continue;
@@ -368,12 +431,20 @@ impl SyncManager {
 
             // Step 1: Apply EFI keys to existing system devices
             for adapter_mac in &adapters {
+                if self.interrupted() {
+                    log!("[BlueVein] Synchronization interrupted before merging adapter keys");
+                    return Ok(());
+                }
                 let mut merged_devices = Vec::new();
                 if let Some(efi_devices) = efi_cfg.get_adapter_devices(adapter_mac) {
                     if let Some(system_devices) = system_config.get_adapter_devices(adapter_mac) {
                         log!("[BlueVein] Processing adapter {}", adapter_mac);
 
                         for (device_mac, efi_device) in efi_devices {
+                            if self.interrupted() {
+                                log!("[BlueVein] Synchronization interrupted while merging devices");
+                                return Ok(());
+                            }
                             let local_device = system_devices.get(device_mac);
                             let label = describe(device_mac, [local_device, Some(efi_device)]);
                             if let Some(marker) = &efi_device.pending_deletion {
@@ -381,7 +452,7 @@ impl SyncManager {
                                 if completed_deletions.contains(&deletion_id) {
                                     continue;
                                 }
-                                if !matches!(marker.source.as_str(), "linux" | "windows") {
+                                if !matches!(marker.source.as_str(), "linux" | "windows" | "macos") {
                                     log!("[BlueVein] Unknown deletion marker source for {}; leaving it untouched", label);
                                     continue;
                                 }
@@ -486,6 +557,10 @@ impl SyncManager {
 
                     let efi_devices = efi_cfg.get_adapter_devices(adapter_mac);
                     for (device_mac, system_device) in system_devices {
+                        if self.interrupted() {
+                            log!("[BlueVein] Synchronization interrupted while collecting new devices");
+                            return Ok(());
+                        }
                         if completed_deletions.contains(&(adapter_mac.clone(), device_mac.clone())) {
                             continue;
                         }
@@ -523,6 +598,9 @@ impl SyncManager {
             log!("[BlueVein] Shared config unchanged; skipping EFI write");
         } else if !apply {
             log!("[BlueVein] AUDIT would update shared EFI config; no key writes performed");
+        } else if self.interrupted() {
+            log!("[BlueVein] Synchronization interrupted; skipping the EFI write");
+            return Ok(());
         } else {
             // Write merged config back to EFI
             match self.write_verified(&final_config) {
@@ -677,7 +755,7 @@ impl SyncManager {
             Some(shared) if shared.pending_deletion.is_some() => {
                 let marker = shared.pending_deletion.as_ref().unwrap();
                 let label = describe(&device.mac_address, [Some(&device), Some(shared)]);
-                if !matches!(marker.source.as_str(), "linux" | "windows") {
+                if !matches!(marker.source.as_str(), "linux" | "windows" | "macos") {
                     log!(
                         "[BlueVein] Unknown deletion marker source for {}; leaving it untouched",
                         label
@@ -800,6 +878,9 @@ mod tests {
         block_updates: bool,
         prepared_exports: usize,
         operations: Vec<String>,
+        /// When set, the first local write also requests a graceful shutdown,
+        /// simulating SIGTERM in the middle of a synchronization pass.
+        running: Option<Arc<AtomicBool>>,
     }
     struct Backend(Arc<Mutex<State>>);
     impl BluetoothManager for Backend {
@@ -844,6 +925,10 @@ mod tests {
             state.local_writes += 1;
             state.pending = true;
             state.operations.push(format!("set:{}", device.mac_address));
+            if let Some(running) = &state.running {
+                // Graceful shutdown: the shared `running` flag is cleared.
+                running.store(false, Ordering::Relaxed);
+            }
             Ok(())
         }
         fn remove_device(&mut self, _: &str, mac: &str) -> Result<(), Box<dyn Error>> {
@@ -890,7 +975,7 @@ mod tests {
         state.local.insert(local.mac_address.clone(), local);
         state.shared.update_device("adapter".into(), shared);
         let state = Arc::new(Mutex::new(state));
-        (SyncManager { bt_manager: Box::new(Backend(state.clone())), store: Box::new(Store(state.clone())) }, state)
+        (SyncManager { bt_manager: Box::new(Backend(state.clone())), store: Box::new(Store(state.clone())), running: None }, state)
     }
 
     #[test]
@@ -1354,5 +1439,68 @@ mod tests {
         assert_eq!(state.shared.get_device("adapter", "phone"), Some(&local));
         assert_eq!(state.shared_writes, 1);
         assert_eq!(state.local_writes, 0);
+    }
+
+    #[test]
+    fn shutdown_flag_interrupts_synchronization_before_efi_write_and_activation() {
+        // Two shared bonds to import; the first local write simulates SIGTERM
+        // arriving in the middle of the initial synchronization.
+        let first = device("11");
+        let second = BluetoothDevice {
+            mac_address: "headphones".into(),
+            ..device("22")
+        };
+        let state = Arc::new(Mutex::new(State::default()));
+        {
+            let mut state = state.lock().unwrap();
+            state.allow_missing = true;
+            state.shared.update_device("adapter".into(), first);
+            state.shared.update_device("adapter".into(), second);
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        state.lock().unwrap().running = Some(running.clone());
+        let mut sync = SyncManager {
+            bt_manager: Box::new(Backend(state.clone())),
+            store: Box::new(Store(state.clone())),
+            running: Some(running.clone()),
+        };
+
+        sync.sync_bidirectional().unwrap();
+
+        assert!(!running.load(Ordering::Relaxed));
+        let state = state.lock().unwrap();
+        // Exactly one device was imported, then the per-device check stopped
+        // the pass: no EFI write and no Bluetooth activation on shutdown.
+        assert_eq!(state.local_writes, 1);
+        assert_eq!(state.shared_writes, 0);
+        assert_eq!(state.activations, 0);
+    }
+
+    #[test]
+    fn cleared_running_flag_at_start_does_not_touch_efi_or_keys() {
+        let (mut sync, state) = setup(device("22"), device("11"));
+        // `false` is a shutdown request: the monitor's `running` flag is cleared.
+        sync.set_running_flag(Arc::new(AtomicBool::new(false)));
+        sync.sync_bidirectional().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.local_writes, 0);
+        assert_eq!(state.shared_writes, 0);
+        assert_eq!(state.activations, 0);
+        assert!(state.operations.is_empty());
+    }
+
+    #[test]
+    fn set_running_flag_at_start_does_not_cancel_initial_synchronization() {
+        // Regression: the daemon passes `running == true` before its initial
+        // sync. That means "keep running", not "shutdown requested"; the pass
+        // must publish the local bond to EFI.
+        let (mut sync, state) = setup(device("22"), device("11"));
+        state.lock().unwrap().shared = BlueVeinConfig::new();
+        sync.set_running_flag(Arc::new(AtomicBool::new(true)));
+        sync.sync_bidirectional().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.local_writes, 0);
+        assert_eq!(state.shared_writes, 1);
+        assert_eq!(state.activations, 0);
     }
 }

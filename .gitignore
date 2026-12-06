@@ -12,6 +12,7 @@
 .DS_Store
 
 # Build artifacts
+dist/
 *.exe
 *.dll
 *.so

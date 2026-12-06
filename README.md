@@ -277,6 +277,104 @@ Get-Service BlueVeinService
 > # or simply: mountvol
 > ```
 
+### macOS
+
+BlueVein on macOS keeps keys of devices **already paired in macOS** in sync
+and imports **Classic (BR/EDR)** bonds made on the other OS: it writes
+the `MobileBluetooth` keychain item (or the 10.13–11 `LinkKeys` record), then
+restarts bluetoothd, which rebuilds its device list from those items. A
+dual-mode record is imported as Classic only; the LE half is skipped with a
+warning. LE pairing creation is not supported yet (it needs the private
+`paired.db`); existing LE bonds are updated in place. Intel and Apple Silicon
+are supported.
+
+| macOS | Key storage | Notes |
+|---|---|---|
+| 10.13 – 11 | root's `com.apple.bluetoothd.plist` | writing requires SIP off and a reboot |
+| 12.0 – 26/27 | `/Library/Keychains/System.keychain` | writes work with SIP on |
+
+On macOS 14.4–15.x `launchctl kickstart -k` is refused for bluetoothd, so
+BlueVein restarts it with `pkill bluetoothd`, which works with SIP on. On
+macOS 26/27 with SIP enabled `pkill` is refused too: imported keys are then
+applied after the next reboot. In short: **writing keys on 10.13–11 requires
+SIP off and a reboot; on macOS 12+ writes work with SIP on, and only on 26/27
+is SIP off needed to apply keys without rebooting.**
+
+**EFI share.** Intel Macs already have an ESP; BlueVein finds it with
+`diskutil list -plist` and mounts it itself. Apple Silicon has no ESP in the
+stock layout: install Asahi Linux (its installer creates a FAT32 ESP), use an
+external FAT32/exFAT volume, or point at a FAT32 image:
+
+```bash
+sudo BLUEVEIN_EFI_DEVICE=/Volumes/ESP bluevein sync-once
+sudo BLUEVEIN_EFI_DEVICE=/path/to/esp.img bluevein sync-once
+```
+
+A directory, `/dev/diskXsY` and `diskXsY` are accepted as well. Doctor never
+mounts volumes, and `install` does not mount the ESP either: it only copies the
+binary and installs the LaunchDaemon. The ESP is used when synchronization runs
+(the EFI resolver mounts it if needed), i.e. by `sync-once` or the installed
+service; a FAT32 image or directory is passed via `BLUEVEIN_EFI_DEVICE`.
+
+**Install and service management:**
+
+```bash
+# Build (or use a release binary), then:
+sudo ./bluevein install   # /usr/local/libexec, /usr/local/bin, LaunchDaemon
+sudo ./bluevein start
+bluevein status           # no root required
+
+sudo ./bluevein stop
+sudo ./bluevein uninstall # keeps state and logs
+```
+
+The LaunchDaemon `com.bluevein.daemon` runs the binary with `--service`;
+launchd captures output to `/Library/Logs/BlueVein/bluevein.log`. The macOS
+logger writes UTC timestamps. `BLUEVEIN_EFI_DEVICE` is not inherited by the
+service: add it to `EnvironmentVariables` in the plist if needed.
+
+One-off commands: `sudo bluevein audit-sync` (or `--audit-sync`) previews
+synchronization without changing keys, and `sudo bluevein repair-efi-only`
+publishes the locally stored keys to the ESP without local writes.
+
+The release binaries are ad-hoc signed (no Developer ID or notarization), so a
+downloaded file carries `com.apple.quarantine`. `install` removes the attribute
+from the copies it makes; if you place the binary manually, clear it with
+`xattr -d com.apple.quarantine ./bluevein` first.
+
+**Diagnostics.** `bluevein doctor` (add `sudo` for keychain ACL, ESP and service
+details) prints a read-only `✔`/`!`/`✖` report and exit code 0/1. It checks the
+macOS version and storage, SIP, the ESP/`BLUEVEIN_EFI_DEVICE`, the System
+keychain (without printing secrets), `system_profiler` controller/device counts,
+`bluetoothd`, the launchd job and the log. It never changes the system.
+
+**Selftest report.** `bluevein selftest` writes a Markdown report to
+`/tmp/bluevein-selftest-<timestamp>.md` with the same safe checks plus keychain
+account/field summaries (names and sizes only, never values). Run as root with
+`--classic-import-test` for a reversible Classic import test, and with
+`--le-import-test` for an experimental LE test that backs up
+`paired.db` (and WAL/SHM), inserts one fake row, and removes it afterwards.
+`--include-logs` appends the last 200 log lines with long hex runs redacted.
+
+Step-by-step instructions for community testers on a real Mac:
+[docs/macos-community-test.md](docs/macos-community-test.md).
+
+**Not verified without a real Mac** (unit tests and cross-builds only): actual
+pairing of a device, keychain ACL prompts, whether keys survive
+`stop → write → reboot` on 10.13–11, and `launchctl` races. Owner checklist:
+
+- `sudo bluevein doctor` before and after installing the service;
+- pair a device in macOS, run `bluevein sync-once`, verify `bluevein.json` on
+  the ESP and that the other OS imports the key;
+- pair a Classic device on the other OS, run BlueVein on macOS and confirm the
+  device appears as paired after bluetoothd restarts (LE import is not
+  supported yet);
+- on 10.13–11 check that the key survives a reboot (otherwise treat it as
+  read-only/export-only);
+- on 12+ check the Keychain ACL result and a key update without a reboot;
+- confirm the IRK byte order with `tools/macos-irk-check.py` (see
+  [docs/macos.md](docs/macos.md)).
+
 ## ⌨️ Service Management
 
 ### Linux
@@ -312,6 +410,20 @@ net stop BlueVeinService
 # Check status
 Get-Service BlueVeinService
 ```
+
+### macOS
+
+```bash
+sudo bluevein install     # Install the LaunchDaemon and binaries
+sudo bluevein start       # Load/start the service
+sudo bluevein stop        # Unload the service
+sudo bluevein uninstall   # Remove the job and binaries (state and logs kept)
+bluevein status           # Show launchctl status
+bluevein doctor           # Read-only diagnostics (sudo for keychain/ESP)
+bluevein selftest         # Markdown report; sudo + --classic-import-test/--le-import-test
+```
+
+Log: `/Library/Logs/BlueVein/bluevein.log` (UTC timestamps).
 
 ## <a name="how-it-works"></a>🔥 How It Works?
 
