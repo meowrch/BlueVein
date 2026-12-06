@@ -19,7 +19,7 @@ rustPlatform.buildRustPackage {
   meta = with lib; {
     description = "Bluetooth device synchronization service for dual-boot systems";
     homepage = "https://github.com/meowrch/BlueVein";
-    license = licenses.mit;
+    license = licenses.gpl3Plus;
     mainProgram = "bluevein";
     platforms = platforms.linux;
   };

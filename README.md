@@ -502,6 +502,10 @@ Want to improve BlueVein? We'd love your contribution!
 4. Push to the branch (`git push origin feature/AmazingFeature`)
 5. Open a Pull Request
 
+## 📄 License
+
+BlueVein is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE) for the full text.
+
 ## ☕ Support the Project
 
 <div align="center">

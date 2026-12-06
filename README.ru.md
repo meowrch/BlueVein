@@ -490,6 +490,10 @@ BlueVein **полностью автоматический** и работает
 4. Push в ветку (`git push origin feature/AmazingFeature`)
 5. Откройте Pull Request
 
+## 📄 Лицензия
+
+BlueVein распространяется под **GPL-3.0-or-later**. Полный текст — в [LICENSE](LICENSE).
+
 ## ☕ Поддержать проект
 
 <div align="center">
